@@ -579,8 +579,9 @@ def crawl(
     pages: dict[str, str | None] = {}
 
     def enqueue(url: str, depth: int) -> None:
-        if len(seen) >= max_urls:
-            return
+        # max_urls caps PAGES kept, not URLs seen: subsite sitemaps can seed
+        # tens of thousands of URLs, and capping `seen` silently dropped every
+        # seed sorted after the cap (all lowercase subpaths) from the sitemap.
         if (urllib.parse.urlsplit(url).hostname or "").lower() != site_host:
             return
         if is_asset_url(url) or url in seen:

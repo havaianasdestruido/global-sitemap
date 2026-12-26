@@ -164,6 +164,27 @@ class SeedDiscoveryTests(unittest.TestCase):
                                  'https://pato.is-a.dev/Giggles-Shit/docs/',
                                  'https://pato.is-a.dev/Giggles-Shit/faq/'])
 
+    def test_crawl_cap_counts_pages_not_seen_urls(self):
+        # Regression: subsite sitemaps seed tens of thousands of URLs; when
+        # the cap applied to `seen`, seeds sorted after it (every lowercase
+        # subpath) were silently dropped from the sitemap.
+        def fake_fetch(url, timeout, retries=2):
+            return 200, url, 'text/html', b'<html><body>ok</body></html>', None
+        seeds = [f'https://pato.is-a.dev/BIG/page-{i}.html' for i in range(20)]
+        seeds.append('https://pato.is-a.dev/neo-nt5/')
+        with patch.object(generator, 'fetch', side_effect=fake_fetch):
+            pages = generator.crawl(seeds, 'pato.is-a.dev', max_depth=0,
+                                    max_urls=5, delay=0, timeout=5,
+                                    keep_query=False, robots_rules={})
+        # Page cap still applies (5 pages), but enqueueing never refused the
+        # later seed: with a higher page cap it is reached.
+        self.assertEqual(len(pages), 5)
+        with patch.object(generator, 'fetch', side_effect=fake_fetch):
+            pages = generator.crawl(seeds, 'pato.is-a.dev', max_depth=0,
+                                    max_urls=100, delay=0, timeout=5,
+                                    keep_query=False, robots_rules={})
+        self.assertIn('https://pato.is-a.dev/neo-nt5/', pages)
+
 
 if __name__ == '__main__':
     unittest.main()
