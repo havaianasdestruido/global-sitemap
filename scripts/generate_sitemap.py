@@ -9,7 +9,10 @@ Discovers every page of the site without any credentials:
 2. Seeds extra URLs from the helper index
    https://pato.is-a.dev/gh-pages/URL.html (the weekly
    "Repo websites" list).
-3. Seeds URLs from the public GitHub API
+3. Seeds URLs from each subsite's own sitemap (sitemap.xml,
+   site-sitemap.xml, docs/sitemap.xml under every seeded /<repo>/ root),
+   so pages that no crawled page links to are still discovered.
+4. Seeds URLs from the public GitHub API
    (GET /users/<user>/repos) for every repo with GitHub Pages enabled —
    no token needed.  If the GITHUB_TOKEN environment variable is set it
    is used only to raise the API rate limit.
@@ -321,6 +324,79 @@ def helper_seeds(helper_url: str, site_host: str, timeout: float) -> list[str]:
     return sorted(seeds)
 
 
+def remap_github_pages_seeds(seeds: list[str], github_user: str, site_host: str) -> list[str]:
+    """Map <user>.github.io seed URLs onto the custom-domain site host.
+
+    GitHub Pages project sites live at <user>.github.io/<repo>/, but when
+    the user site has a custom domain the same project is served from
+    <custom-domain>/<repo>/.  The crawler only follows the site host, so
+    unmapped github.io seeds would be discarded by enqueue() — mapping
+    them makes every Pages repo homepage a seed on the real host.
+    """
+    github_host = f"{github_user}.github.io".lower()
+    if site_host == github_host:
+        return list(seeds)
+    remapped: list[str] = []
+    for seed in seeds:
+        parts = urllib.parse.urlsplit(seed)
+        if (parts.hostname or "").lower() == github_host:
+            seed = urllib.parse.urlunsplit(
+                (parts.scheme, site_host, parts.path, parts.query, ""))
+        remapped.append(seed)
+    return remapped
+
+
+# Sitemap locations tried under every seeded subsite root (/<repo>/):
+# Jekyll/Docusaurus default, jekyll-sitemap with a custom name, and a
+# Docusaurus docs section mounted under /<repo>/docs/.
+SUBSITE_SITEMAP_PATHS = ("sitemap.xml", "site-sitemap.xml", "docs/sitemap.xml")
+LOC_RE = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>", re.IGNORECASE)
+
+
+def _sitemap_locs(url: str, timeout: float, depth: int = 0) -> list[str]:
+    """<loc> URLs from a sitemap, following one level of sitemap index."""
+    status, _final, content_type, body, _lastmod = fetch(url, timeout)
+    if status != 200 or not body:
+        return []
+    text = decode_body(body, content_type)
+    locs = LOC_RE.findall(text)
+    if depth == 0 and "<sitemapindex" in text:
+        child_locs: list[str] = []
+        for child in locs:
+            child_locs.extend(_sitemap_locs(child, timeout, depth + 1))
+        return child_locs
+    return locs
+
+
+def subsite_sitemap_seeds(seed_urls, site_host: str, timeout: float) -> list[str]:
+    """Seed URLs from each seeded subsite's own sitemap.
+
+    Link-following alone misses a whole subsite section when the pages
+    that link to it use a wrong prefix (e.g. a Jekyll site built without
+    baseurl linking to /faq/ instead of /<repo>/faq/).  The subsite's own
+    sitemap still lists its pages, so merge those as crawl seeds; the
+    crawl itself still verifies every URL returns an HTML 200.
+    """
+    roots = set()
+    for seed in seed_urls:
+        parts = urllib.parse.urlsplit(seed)
+        if (parts.hostname or "").lower() != site_host:
+            continue
+        segments = [s for s in parts.path.split("/") if s]
+        if len(segments) == 1:
+            roots.add(f"https://{site_host}/{segments[0]}/")
+    seeds: set[str] = set()
+    for root in sorted(roots):
+        for relative in SUBSITE_SITEMAP_PATHS:
+            for loc in _sitemap_locs(root + relative, timeout):
+                normalized = normalize_url(loc)
+                if not normalized or is_asset_url(normalized):
+                    continue
+                if (urllib.parse.urlsplit(normalized).hostname or "").lower() == site_host:
+                    seeds.add(normalized)
+    return sorted(seeds)
+
+
 def parse_robots(text: str):
     """Minimal robots.txt parser (Disallow/Allow per user-agent + Sitemap lines)."""
     sitemaps: list[str] = []
@@ -585,22 +661,24 @@ def main() -> int:
     seeds: set[str] = {site_url}
 
     if not args.no_helper:
-        log("Seed 1/3: helper URL index")
+        log("Seed 1/4: helper URL index")
         helper = helper_seeds(args.helper_url, site_host, args.timeout)
         log(f"  + {len(helper)} same-host seed(s) from {args.helper_url}")
         seeds.update(helper)
     else:
-        log("Seed 1/3: helper URL index (skipped)")
+        log("Seed 1/4: helper URL index (skipped)")
 
     if not args.no_github and args.github_user:
-        log("Seed 2/3: GitHub Pages repos (public API, no token needed)")
-        github = github_pages_seeds(args.github_user, os.environ.get("GITHUB_TOKEN"))
+        log("Seed 2/4: GitHub Pages repos (public API, no token needed)")
+        github = remap_github_pages_seeds(
+            github_pages_seeds(args.github_user, os.environ.get("GITHUB_TOKEN")),
+            args.github_user, site_host)
         log(f"  + {len(github)} Pages seed(s) for user '{args.github_user}'")
         seeds.update(github)
     else:
-        log("Seed 2/3: GitHub Pages repos (skipped)")
+        log("Seed 2/4: GitHub Pages repos (skipped)")
 
-    log("Seed 3/3: explicit --seed URLs")
+    log("Seed 3/4: explicit --seed URLs")
     for seed in args.seed:
         normalized = normalize_url(seed)
         if normalized:
@@ -622,6 +700,11 @@ def main() -> int:
             log("robots.txt: not present, crawling everything")
     else:
         log("robots.txt: ignored by request")
+
+    log("Seed 4/4: per-subsite sitemaps (sitemap.xml / site-sitemap.xml / docs/sitemap.xml)")
+    subsite = subsite_sitemap_seeds(sorted(seeds), site_host, args.timeout)
+    log(f"  + {len(subsite)} seed(s) from subsite sitemaps")
+    seeds.update(subsite)
 
     log(f"Crawling {len(seeds)} seed URL(s)...")
     pages = crawl(

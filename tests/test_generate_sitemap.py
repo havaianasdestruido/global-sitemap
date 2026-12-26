@@ -127,5 +127,43 @@ class XmlSitemapTests(unittest.TestCase):
                 os.chdir(previous)
 
 
+
+class SeedDiscoveryTests(unittest.TestCase):
+    def test_github_pages_seeds_remapped_to_custom_domain(self):
+        seeds = ['https://havaianasdestruido.github.io/Giggles-Shit/',
+                 'https://havaianasdestruido.github.io/']
+        self.assertEqual(
+            generator.remap_github_pages_seeds(
+                seeds, 'havaianasdestruido', 'pato.is-a.dev'),
+            ['https://pato.is-a.dev/Giggles-Shit/', 'https://pato.is-a.dev/'])
+        # No remapping when the site itself is the github.io host.
+        self.assertEqual(
+            generator.remap_github_pages_seeds(
+                seeds, 'havaianasdestruido', 'havaianasdestruido.github.io'),
+            seeds)
+
+    def test_subsite_sitemap_seeds_merge_locs(self):
+        pages = {
+            'https://pato.is-a.dev/Giggles-Shit/site-sitemap.xml':
+                '<urlset><url><loc>https://pato.is-a.dev/Giggles-Shit/faq/</loc></url>'
+                '<url><loc>https://pato.is-a.dev/Giggles-Shit/</loc></url>'
+                '<url><loc>https://other.example/x/</loc></url></urlset>',
+            'https://pato.is-a.dev/Giggles-Shit/docs/sitemap.xml':
+                '<urlset><url><loc>https://pato.is-a.dev/Giggles-Shit/docs/</loc></url></urlset>',
+        }
+        def fake_fetch(url, timeout, retries=2):
+            body = pages.get(url)
+            if body is None:
+                return 404, url, '', b'', None
+            return 200, url, 'application/xml', body.encode(), None
+        with patch.object(generator, 'fetch', side_effect=fake_fetch):
+            seeds = generator.subsite_sitemap_seeds(
+                ['https://pato.is-a.dev/', 'https://pato.is-a.dev/Giggles-Shit/'],
+                'pato.is-a.dev', timeout=5)
+        self.assertEqual(seeds, ['https://pato.is-a.dev/Giggles-Shit/',
+                                 'https://pato.is-a.dev/Giggles-Shit/docs/',
+                                 'https://pato.is-a.dev/Giggles-Shit/faq/'])
+
+
 if __name__ == '__main__':
     unittest.main()
